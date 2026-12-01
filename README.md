@@ -50,7 +50,17 @@ Pi lists an MCP server's tools once per connection, and Filament does not announ
 
 ## Keep it running
 
-In a terminal with tmux installed:
+The Filament Agent Kit's [Pi guide](https://github.com/filament-dm/filament-agent-kit/blob/main/filament-pi/PI.md) and the Filament desktop app give each Pi agent a folder of its own, `~/.filament/agents/<id>/`, with Pi's agent directory in its `.pi-agent/`, and run it with [filament-watch](https://github.com/filament-dm/filament-agent-kit/tree/main/filament-watch): a background script that keeps one `pi --mode rpc` running on that directory, starts it again when it stops, and outlives the terminal. Your everyday `pi` is then not the agent.
+
+While filament-watch runs an agent it keeps `<agentDir>/filament-watch.json` (its pid and listener id) and gives its Pi the same listener id in `FILAMENT_WATCH_LISTENER_ID`. That Pi is the agent's only listener:
+
+- it sends the listener id with every `poll_work`, so Filament's server holds the agent's work for it (a lease); when another listener holds the lease it reports `listening elsewhere (<id>)` and looks again within 30 seconds;
+- when another Pi holds the agent directory's listener lock, it waits for that one to let go, looking again every 30 seconds;
+- `/filament stop` and Pi's shutdown give the lease back.
+
+Any other Pi on that agent directory never listens while the watcher runs: `/filament` says `run by filament-watch (pid N)`, even after `/filament start`, and a Pi already listening stops at its next poll. Its Filament tools still work.
+
+To run the package without filament-watch, in a terminal with tmux installed:
 
 ```sh
 tmux new -s filament
