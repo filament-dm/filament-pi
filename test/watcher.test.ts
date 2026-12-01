@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile, access, readFile } from 'node:fs/promises';
+import { writeFile, access, readFile, mkdir, copyFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Listener } from '../extensions/filament/listener.ts';
-import { otherWatcher, ownListenerId, MARKER } from '../extensions/filament/watcher.ts';
+import { agentHome, otherWatcher, ownListenerId, MARKER } from '../extensions/filament/watcher.ts';
 import { fixture, until } from './helpers.ts';
 import { flush } from './fake-filament.ts';
 
@@ -81,4 +81,46 @@ test('W8 watcher: only a well-formed listener id and a live watcher count', asyn
   assert.equal(ownListenerId({FILAMENT_WATCH_LISTENER_ID: 'bad id'}), undefined);
   assert.equal(ownListenerId({}), undefined);
   assert.equal(await otherWatcher('/nonexistent', undefined), undefined);
+});
+
+// A Pi on an agent home's own .pi-agent, sharing the fixture's sign-in and fake server.
+async function homePi(f: any, startWatcher: (home: string) => Promise<{ok: boolean; message: string}>) {
+  const home = join(f.dir, 'home'), agentDir = join(home, '.pi-agent');
+  await mkdir(agentDir, {recursive: true});
+  await writeFile(join(home, 'filament-agent.md'), '---\nid: abcd1234\nengine: pi\n---\n# Tester\n');
+  for (const file of ['mcp-auth.json', 'mcp.json']) await copyFile(join(f.dir, file), join(agentDir, file));
+  const pi = new Listener(f.pi, {...f.options, agentDir: () => agentDir, env: {}, startWatcher});
+  return {home, agentDir, pi};
+}
+test('W9 watcher: an agent home\'s own Pi starts filament-watch instead of listening', async t => {
+  const f = await fixture(t, {env: {}}); const polls = f.server.count('poll_work');
+  const calls: string[] = [];
+  const {home, agentDir, pi} = await homePi(f, async h => { calls.push(h); await marker(agentDir); return {ok: true, message: 'started'}; });
+  t.after(() => pi.stop());
+  await pi.start(f.ctx);
+  assert.deepEqual(calls, [home]);
+  assert.equal(pi.status, `run by filament-watch (pid ${process.pid})`);
+  assert.equal(pi.current, undefined);
+  assert.equal(await exists(join(agentDir, 'filament', 'listener.lock')), false);
+  assert.equal(f.server.count('poll_work'), polls);
+  // Asked to start again, it starts the watcher again (a no-op there) and still doesn't listen.
+  await pi.command('start', f.ctx);
+  assert.equal(pi.current, undefined);
+});
+test('W10 watcher: when filament-watch won\'t start, an agent home\'s Pi still doesn\'t listen and says why', async t => {
+  const f = await fixture(t, {env: {}}); const polls = f.server.count('poll_work');
+  const {pi} = await homePi(f, async () => ({ok: false, message: 'MISSING_TOOLS: filament-watch needs jq'}));
+  t.after(() => pi.stop());
+  await pi.start(f.ctx);
+  assert.equal(pi.status, "filament-watch didn't start");
+  assert.equal(pi.current, undefined);
+  assert.equal(f.server.count('poll_work'), polls);
+  assert.ok(f.notices.some(n => n.includes('MISSING_TOOLS')), JSON.stringify(f.notices));
+});
+test('W11 watcher: only a .pi-agent beside a filament-agent.md is an agent home', async t => {
+  const f = await fixture(t, {env: {}});
+  const {home, agentDir} = await homePi(f, async () => ({ok: true, message: ''}));
+  assert.equal(await agentHome(agentDir), home);
+  assert.equal(await agentHome(f.dir), undefined);
+  assert.equal(await agentHome(join(home, 'elsewhere')), undefined);
 });

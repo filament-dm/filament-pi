@@ -60,6 +60,8 @@ While filament-watch runs an agent it keeps `<agentDir>/filament-watch.json` (it
 
 Any other Pi on that agent directory never listens while the watcher runs: `/filament` says `run by filament-watch (pid N)`, even after `/filament start`, and a Pi already listening stops at its next poll. Its Filament tools still work.
 
+A Pi opened on an agent's own `.pi-agent` (one beside a `filament-agent.md`) never listens itself, watcher or not. When no watcher runs, it runs `~/.filament/bin/filament-watch start <home>`, which does nothing when one already runs, and leaves the agent's work to it. If the watcher won't start, `/filament` says so and nothing listens until it does.
+
 To run the package without filament-watch, in a terminal with tmux installed:
 
 ```sh

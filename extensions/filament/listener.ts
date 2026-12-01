@@ -15,8 +15,8 @@ import type { Attempt, Attachment } from './state.ts';
 import { render, localpart, clean } from './render.ts';
 import type { Batch, Identity, Item, Message } from './render.ts';
 import { lookAround } from './look-around.ts';
-import { otherWatcher, ownListenerId } from './watcher.ts';
-import type { Watcher } from './watcher.ts';
+import { agentHome, otherWatcher, ownListenerId, startWatcher } from './watcher.ts';
+import type { StartWatcher, Watcher } from './watcher.ts';
 
 export type Run = {client: FilamentClient; abort: AbortController; polling: AbortController; lock: ListenerLock;
   fingerprint: string; stopping: boolean; timers: Set<unknown>; sends: Set<Promise<unknown>>; cursor?: string; ackIds: string[]; failures: number; namingAt?: number; leased?: boolean};
@@ -26,7 +26,7 @@ export type ReplyParams = {reply_key: string; markdown_body?: string; ack?: bool
 export type ProcessState = {incarnation?: number; nonce?: string; counter?: number; notices?: Set<string>; names?: Map<string, string>; active?: Listener};
 export type Options = {agentDir: () => string; endpoint?: () => string; clock?: Clock; fetch?: Fetch;
   autoLoop?: boolean; processState?: (directory: string) => ProcessState; log?: (message: string) => void; lockHooks?: LockHooks; checkpoint?: (name: string) => Promise<void>;
-  env?: NodeJS.ProcessEnv; alive?: (pid: number) => boolean};
+  env?: NodeJS.ProcessEnv; alive?: (pid: number) => boolean; startWatcher?: StartWatcher};
 // The upload side-channel stores what the Content-Type says (it recognises images from their bytes).
 const UPLOAD_TYPES: Record<string, string> = {png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml',
   pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', csv: 'text/csv', json: 'application/json', html: 'text/html',
@@ -79,6 +79,17 @@ export class Listener {
     this.status = `run by filament-watch (pid ${watcher.pid})`;
     this.notice('watched', WATCHED);
   }
+  async handOver(): Promise<boolean> {
+    const home = await agentHome(this.options.agentDir());
+    if (!home) return false;
+    const started = await (this.options.startWatcher ?? startWatcher())(home);
+    const watcher = await this.watcher();
+    if (watcher) { this.watched(watcher); return true; }
+    this.status = started.ok ? 'filament-watch starting' : "filament-watch didn't start";
+    this.notice('watch start', started.ok ? "filament-watch is starting to answer this agent's Filament work, so this Pi does not listen."
+      : `filament-watch didn't start for this agent (${started.message}), so nothing answers its Filament work. Run filament-watch start ${home} to see why.`);
+    return true;
+  }
   pollArgs(args: Record<string, unknown>) { const id = this.listenerId; return id ? {...args, listener_id: id} : args; }
   clearStandby() { if (this.standby !== undefined) { this.clock.clear(this.standby); this.standby = undefined; } }
   constructor(pi: Listener['pi'], options: Options) { this.pi = pi; this.options = options; this.clock = options.clock ?? systemClock; }
@@ -127,6 +138,9 @@ export class Listener {
       // Never a second listener for an agent filament-watch runs, even when asked to start.
       const watcher = await this.watcher();
       if (watcher) { this.watched(watcher); return; }
+      // An agent home's own Pi never listens itself: filament-watch is its only listener, so a Pi
+      // opened on it starts the watcher (a no-op when it already runs) and leaves the work to it.
+      if (!this.listenerId && await this.handOver()) return;
       try {
         const dir = join(this.options.agentDir(), 'filament');
         this.processState = this.options.processState?.(dir) ?? this.processState;
