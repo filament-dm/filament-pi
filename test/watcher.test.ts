@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { writeFile, access, readFile, mkdir, copyFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Listener } from '../extensions/filament/listener.ts';
-import { agentHome, otherWatcher, ownListenerId, MARKER } from '../extensions/filament/watcher.ts';
+import { agentHome, homeFor, otherWatcher, ownListenerId, MARKER } from '../extensions/filament/watcher.ts';
 import { fixture, until } from './helpers.ts';
 import { flush } from './fake-filament.ts';
 
@@ -123,4 +123,50 @@ test('W11 watcher: only a .pi-agent beside a filament-agent.md is an agent home'
   assert.equal(await agentHome(agentDir), home);
   assert.equal(await agentHome(f.dir), undefined);
   assert.equal(await agentHome(join(home, 'elsewhere')), undefined);
+});
+
+// A Pi started in a folder, on its everyday agent directory (the fixture's).
+async function folderPi(f: any, cwd: string, agentsDir: string, startWatcher: (home: string) => Promise<{ok: boolean; message: string}>) {
+  const pi = new Listener(f.pi, {...f.options, env: {}, agentsDir, startWatcher});
+  return {pi, ctx: {...f.ctx, cwd}};
+}
+const agentFile = (home: string, engine: string, dir = home) =>
+  writeFile(join(home, 'filament-agent.md'), `---\nid: abcd1234\nengine: ${engine}\ndir: ${dir}\n---\n# Tester\n`);
+test('W12 watcher: a Pi started in a Pi agent\'s home hands over to filament-watch', async t => {
+  const f = await fixture(t, {env: {}}); await f.listener.stop(); const polls = f.server.count('poll_work');
+  const agents = join(f.dir, 'agents'), home = join(agents, 'abcd1234');
+  await mkdir(home, {recursive: true}); await agentFile(home, 'pi');
+  const calls: string[] = [];
+  const {pi, ctx} = await folderPi(f, home, agents, async h => { calls.push(h); return {ok: true, message: 'started'}; });
+  t.after(() => pi.stop());
+  await pi.start(ctx);
+  assert.deepEqual(calls, [home]);
+  assert.equal(pi.current, undefined);
+  assert.equal(pi.status, 'filament-watch starting');
+  assert.equal(f.server.count('poll_work'), polls);
+});
+test('W13 watcher: a Pi started in the folder a Pi agent works in hands over to its home', async t => {
+  const f = await fixture(t, {env: {}}); await f.listener.stop();
+  const agents = join(f.dir, 'agents'), home = join(agents, 'abcd1234'), folder = join(f.dir, 'project');
+  await mkdir(home, {recursive: true}); await mkdir(folder); await agentFile(home, 'pi', folder);
+  assert.equal(await homeFor(folder, agents), home);
+  const calls: string[] = [];
+  const {pi, ctx} = await folderPi(f, folder, agents, async h => { calls.push(h); return {ok: true, message: ''}; });
+  t.after(() => pi.stop());
+  await pi.start(ctx);
+  assert.deepEqual(calls, [home]);
+  assert.equal(pi.current, undefined);
+});
+test('W14 watcher: another engine\'s agent folder, or any other folder, is not handed over', async t => {
+  const f = await fixture(t, {env: {}}); await f.listener.stop();
+  const agents = join(f.dir, 'agents'), home = join(agents, 'abcd1234');
+  await mkdir(home, {recursive: true}); await agentFile(home, 'claude');
+  assert.equal(await homeFor(home, agents), undefined);
+  assert.equal(await homeFor(f.dir, agents), undefined);
+  const calls: string[] = [];
+  const {pi, ctx} = await folderPi(f, home, agents, async h => { calls.push(h); return {ok: true, message: ''}; });
+  t.after(() => pi.stop());
+  await pi.start(ctx); await pi.pollOnce(false);
+  assert.deepEqual(calls, []);
+  assert.equal(pi.status, 'listening');
 });

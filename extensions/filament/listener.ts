@@ -15,7 +15,7 @@ import type { Attempt, Attachment } from './state.ts';
 import { render, localpart, clean } from './render.ts';
 import type { Batch, Identity, Item, Message } from './render.ts';
 import { lookAround } from './look-around.ts';
-import { agentHome, otherWatcher, ownListenerId, startWatcher } from './watcher.ts';
+import { agentHome, homeFor, otherWatcher, ownListenerId, startWatcher } from './watcher.ts';
 import type { StartWatcher, Watcher } from './watcher.ts';
 
 export type Run = {client: FilamentClient; abort: AbortController; polling: AbortController; lock: ListenerLock;
@@ -26,7 +26,7 @@ export type ReplyParams = {reply_key: string; markdown_body?: string; ack?: bool
 export type ProcessState = {incarnation?: number; nonce?: string; counter?: number; notices?: Set<string>; names?: Map<string, string>; active?: Listener};
 export type Options = {agentDir: () => string; endpoint?: () => string; clock?: Clock; fetch?: Fetch;
   autoLoop?: boolean; processState?: (directory: string) => ProcessState; log?: (message: string) => void; lockHooks?: LockHooks; checkpoint?: (name: string) => Promise<void>;
-  env?: NodeJS.ProcessEnv; alive?: (pid: number) => boolean; startWatcher?: StartWatcher};
+  env?: NodeJS.ProcessEnv; alive?: (pid: number) => boolean; startWatcher?: StartWatcher; agentsDir?: string};
 // The upload side-channel stores what the Content-Type says (it recognises images from their bytes).
 const UPLOAD_TYPES: Record<string, string> = {png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml',
   pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', csv: 'text/csv', json: 'application/json', html: 'text/html',
@@ -79,8 +79,10 @@ export class Listener {
     this.status = `run by filament-watch (pid ${watcher.pid})`;
     this.notice('watched', WATCHED);
   }
-  async handOver(): Promise<boolean> {
-    const home = await agentHome(this.options.agentDir());
+  // This Pi is the agent when it runs on the agent's own .pi-agent, or was started in the folder
+  // a Pi agent works in (whose project .pi/ gives it the agent's Filament server).
+  async handOver(cwd: string): Promise<boolean> {
+    const home = await agentHome(this.options.agentDir()) ?? await homeFor(cwd, this.options.agentsDir);
     if (!home) return false;
     const started = await (this.options.startWatcher ?? startWatcher())(home);
     const watcher = await this.watcher();
@@ -140,7 +142,7 @@ export class Listener {
       if (watcher) { this.watched(watcher); return; }
       // An agent home's own Pi never listens itself: filament-watch is its only listener, so a Pi
       // opened on it starts the watcher (a no-op when it already runs) and leaves the work to it.
-      if (!this.listenerId && await this.handOver()) return;
+      if (!this.listenerId && await this.handOver(ctx.cwd ?? process.cwd())) return;
       try {
         const dir = join(this.options.agentDir(), 'filament');
         this.processState = this.options.processState?.(dir) ?? this.processState;

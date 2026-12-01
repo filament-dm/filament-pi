@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { readFile, stat } from 'node:fs/promises';
+import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -27,6 +27,31 @@ export async function agentHome(agentDir: string): Promise<string | undefined> {
   if (basename(dir) !== '.pi-agent') return;
   const home = dirname(dir);
   return stat(join(home, 'filament-agent.md')).then(s => s.isFile() ? home : undefined, () => undefined);
+}
+// A frontmatter value from an agent file, without surrounding quotes.
+function field(text: string, key: string): string | undefined {
+  const front = text.match(/^---\n([\s\S]*?)\n---/)?.[1] ?? '';
+  const line = front.split('\n').find(l => l.startsWith(`${key}:`));
+  return line?.slice(key.length + 1).trim().replace(/^(["'])(.*)\1$/, '$2') || undefined;
+}
+const real = (path: string) => realpath(path).catch(() => resolve(path));
+// The home of the Pi agent that works in this folder: the folder itself when it holds an agent
+// file, else the home under agentsDir whose agent file's dir: is this folder. Only a Pi agent's
+// (engine: pi): a Claude Code or Codex agent's folder is not this Pi's to hand over.
+export async function homeFor(cwd: string, agentsDir = join(homedir(), '.filament', 'agents')): Promise<string | undefined> {
+  const here = await real(cwd);
+  const isPi = async (home: string) => {
+    const text = await readFile(join(home, 'filament-agent.md'), 'utf8').catch(() => '');
+    return field(text, 'engine') === 'pi' ? text : undefined;
+  };
+  if (await isPi(here)) return resolve(cwd);
+  let ids: string[] = [];
+  try { ids = await readdir(agentsDir); } catch { return; }
+  for (const id of ids) {
+    const home = join(agentsDir, id), text = await isPi(home);
+    const dir = text && field(text, 'dir');
+    if (dir && await real(dir) === here) return home;
+  }
 }
 export type StartWatcher = (home: string) => Promise<{ok: boolean; message: string}>;
 // `filament-watch start <home>`, which starts the agent's watcher in the background and does
