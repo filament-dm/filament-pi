@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile, access, readFile, mkdir, copyFile } from 'node:fs/promises';
+import { writeFile, access, readFile, mkdir, copyFile, readlink, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Listener } from '../extensions/filament/listener.ts';
 import { agentHome, homeFor, otherWatcher, ownListenerId, MARKER } from '../extensions/filament/watcher.ts';
+import { mover, MOVED } from '../extensions/filament/move.ts';
 import { fixture, until } from './helpers.ts';
 import { flush } from './fake-filament.ts';
 
@@ -169,4 +170,102 @@ test('W14 watcher: another engine\'s agent folder, or any other folder, is not h
   await pi.start(ctx); await pi.pollOnce(false);
   assert.deepEqual(calls, []);
   assert.equal(pi.status, 'listening');
+});
+
+// An everyday Pi that an older guide made the agent: the fixture's, once it has said hello.
+async function everydayAgent(t: any, start: (home: string) => Promise<{ok: boolean; message: string}>, fetched?: string) {
+  const f = await fixture(t, {env: {}}); await f.poll(); await f.listener.stop();
+  await writeFile(join(f.dir, 'settings.json'), JSON.stringify({defaultModel: 'm', defaultProvider: 'p', theme: 'dark',
+    packages: ['npm:other-package', 'git:github.com/filament-dm/filament-pi']}));
+  await writeFile(join(f.dir, 'auth.json'), '{}');
+  const agents = join(f.dir, 'agents'), watch = join(f.dir, 'bin', 'filament-watch');
+  if (fetched === undefined) { await mkdir(join(f.dir, 'bin')); await writeFile(watch, '#!/usr/bin/env bash\nWATCH_VERSION="x"\npi_project_files\n'); }
+  const get = (async () => fetched ? new Response(fetched) : new Response('', {status: 404})) as typeof fetch;
+  const calls: string[] = [];
+  const pi = new Listener(f.pi, {...f.options, env: {}, move: mover({agentsDir: agents, watch, fetch: get,
+    start: async home => { calls.push(home); return start(home); }})});
+  t.after(() => pi.stop());
+  return {f, pi, agents, watch, calls};
+}
+test('W15 move: an everyday Pi that is the agent moves it into a home under filament-watch, sign-in and state too', async t => {
+  const {f, pi, agents, calls} = await everydayAgent(t, async () => ({ok: true, message: 'started'}));
+  const polls = f.server.count('poll_work');
+  await pi.start(f.ctx);
+  const [id] = await readdir(agents), home = join(agents, id), agentDir = join(home, '.pi-agent');
+  assert.match(id, /^[a-z0-9]{8}$/);
+  assert.deepEqual(calls, [home]);
+  assert.equal(pi.status, `moved to filament-watch (${home})`);
+  assert.equal(pi.current, undefined);
+  assert.equal(f.server.count('poll_work'), polls);
+  assert.equal(await readFile(join(home, 'filament-agent.md'), 'utf8'),
+    `---\nid: ${id}\nserver: filament\nengine: pi\ndir: ${home}\nuser_id: @agent:fake.test\n---\n# Test Agent\n`);
+  assert.equal(await readFile(join(home, 'filament-watch.conf'), 'utf8'), `engine=pi\nagent=${id}\nserver=filament\ndir=${home}\n`);
+  // The same server and sign-in, the owner's models by link, and only Filament's package.
+  assert.deepEqual(JSON.parse(await readFile(join(agentDir, 'mcp.json'), 'utf8')), {mcpServers: {filament: {url: f.server.endpoint}}});
+  assert.deepEqual(Object.keys(JSON.parse(await readFile(join(agentDir, 'mcp-auth.json'), 'utf8'))), [`mcp__filament|${f.server.endpoint}`]);
+  assert.equal(await readlink(join(agentDir, 'auth.json')), join(f.dir, 'auth.json'));
+  assert.deepEqual(JSON.parse(await readFile(join(agentDir, 'settings.json'), 'utf8')),
+    {defaultProvider: 'p', defaultModel: 'm', packages: ['git:github.com/filament-dm/filament-pi']});
+  // Its state went with it (so its Pi there says no second hello); this Pi keeps a pause.
+  assert.equal(JSON.parse(await readFile(join(agentDir, 'filament', 'hello.json'), 'utf8')).agent_user_id, '@agent:fake.test');
+  assert.equal(await exists(join(agentDir, 'filament', 'listener.lock')), false);
+  const paused = JSON.parse(await readFile(join(f.dir, 'filament', 'paused.json'), 'utf8'));
+  assert.equal(paused.reason, MOVED); assert.equal(paused.home, home);
+  assert.ok(f.notices.some(n => n.includes('moved into a home of its own')), JSON.stringify(f.notices));
+  // Never this Pi's to listen for again, even when asked.
+  await pi.command('start', f.ctx);
+  assert.equal(pi.current, undefined); assert.equal(pi.status, `moved to filament-watch (${home})`);
+  assert.equal(f.server.count('poll_work'), polls);
+  assert.deepEqual(calls, [home]);
+});
+test('W16 move: when filament-watch won\'t start there, it all comes back and this Pi listens', async t => {
+  const {f, pi, agents} = await everydayAgent(t, async () => ({ok: false, message: 'MISSING_TOOLS: needs pi'}));
+  await pi.start(f.ctx); await pi.pollOnce(false);
+  assert.equal(pi.status, 'listening');
+  assert.deepEqual(await readdir(agents), []);
+  assert.equal(await exists(join(f.dir, 'filament', 'paused.json')), false);
+  assert.equal(JSON.parse(await readFile(join(f.dir, 'filament', 'hello.json'), 'utf8')).agent_user_id, '@agent:fake.test');
+  assert.ok(f.notices.some(n => n.includes('stays the Filament agent for now') && n.includes('MISSING_TOOLS')), JSON.stringify(f.notices));
+});
+test('W17 move: without a filament-watch that runs Pi homes, here or published, the agent stays and listens', async t => {
+  const {f, pi, agents, watch, calls} = await everydayAgent(t, async () => ({ok: true, message: ''}), '');
+  await pi.start(f.ctx); await pi.pollOnce(false);
+  assert.equal(pi.status, 'listening');
+  assert.deepEqual(calls, []);
+  assert.equal(await exists(agents), false);
+  assert.equal(await exists(watch), false);
+});
+test('W18 move: a published filament-watch that runs Pi homes is fetched to where the canonical copy goes', async t => {
+  const text = '#!/usr/bin/env bash\nWATCH_VERSION="2026-12-01.6"\npi_project_files\n';
+  const {f, pi, watch} = await everydayAgent(t, async () => ({ok: true, message: ''}), text);
+  await pi.start(f.ctx);
+  assert.match(pi.status, /^moved to filament-watch/);
+  assert.equal(await readFile(watch, 'utf8'), text);
+});
+test('W19 move: a Pi that has never been the agent, or runs on a .pi-agent, moves nothing', async t => {
+  const f = await fixture(t, {env: {}}); await f.listener.stop();
+  const agents = join(f.dir, 'agents');
+  let moved = 0;
+  const pi = new Listener(f.pi, {...f.options, env: {}, move: async () => { moved++; return {stay: 'x', quiet: true}; }});
+  t.after(() => pi.stop());
+  await pi.start(f.ctx); await pi.pollOnce(false);
+  assert.equal(pi.status, 'listening'); assert.equal(moved, 1);
+  // The mover itself finds no hello in a fresh agent directory.
+  const fresh = join(f.dir, 'fresh'); await mkdir(fresh);
+  assert.deepEqual(await mover({agentsDir: agents})(fresh, async () => {}), {stay: 'not an agent yet', quiet: true});
+  await pi.stop();
+  const {agentDir} = await homePi(f, async () => ({ok: true, message: ''}));
+  const other = new Listener(f.pi, {...f.options, agentDir: () => agentDir, env: {}, agentsDir: agents,
+    startWatcher: async () => ({ok: true, message: ''}), move: async () => { moved++; return {stay: 'x'}; }});
+  t.after(() => other.stop());
+  await other.start(f.ctx);
+  assert.equal(moved, 1);
+});
+test('W20 move: "move": false in filament.json keeps the agent in this Pi', async t => {
+  const {f, pi, agents, calls} = await everydayAgent(t, async () => ({ok: true, message: ''}));
+  await writeFile(join(f.dir, 'filament.json'), JSON.stringify({move: false}));
+  await pi.start(f.ctx); await pi.pollOnce(false);
+  assert.equal(pi.status, 'listening');
+  assert.deepEqual(calls, []);
+  assert.equal(await exists(agents), false);
 });

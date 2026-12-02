@@ -144,7 +144,7 @@ test('L18 bypass: posting that answers delivered work is blocked, every other po
   assert.equal(guidelines.length, 12);
 });
 test('L19 settings: missing defaults, wait clamp, unknown warning', async t => {
-  const f = await fixture(t); assert.deepEqual(await settings(f.dir), {wait: 30, autoStart: true, contextMessages: 25, toolsRefreshMinutes: 60, warnings: []});
+  const f = await fixture(t); assert.deepEqual(await settings(f.dir), {wait: 30, autoStart: true, move: true, contextMessages: 25, toolsRefreshMinutes: 60, warnings: []});
   await writeFile(join(f.dir, 'filament.json'), JSON.stringify({wait: 90, unexpected: 1})); const config = await settings(f.dir); assert.equal(config.wait, 60); assert.deepEqual(config.warnings, ['Unknown setting: unexpected']);
 });
 test('L20 rpc output: exactly one status message, structured details, no stdout', async t => {

@@ -52,9 +52,9 @@ export async function settings(agentDir: string) {
   const integer = (value: unknown, fallback: number, low: number, high: number) =>
     typeof value === 'number' && Number.isFinite(value) ? Math.min(high, Math.max(low, Math.trunc(value))) : fallback;
   return {
-    wait: integer(data.wait, 30, 1, 60), autoStart: data.autoStart !== false,
+    wait: integer(data.wait, 30, 1, 60), autoStart: data.autoStart !== false, move: data.move !== false,
     contextMessages: integer(data.contextMessages, 25, 1, 100),
     toolsRefreshMinutes: integer(data.toolsRefreshMinutes, 60, 5, 1440),
-    warnings: Object.keys(data).filter(k => !['wait', 'autoStart', 'contextMessages', 'toolsRefreshMinutes'].includes(k)).map(k => `Unknown setting: ${k}`),
+    warnings: Object.keys(data).filter(k => !['wait', 'autoStart', 'move', 'contextMessages', 'toolsRefreshMinutes'].includes(k)).map(k => `Unknown setting: ${k}`),
   };
 }
