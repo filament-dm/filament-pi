@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { lookAround } from '../extensions/filament/look-around.ts';
+import { helloText, lookAround } from '../extensions/filament/look-around.ts';
 import { fixture } from './helpers.ts';
 
 const looks = (f: any) => f.messages.filter((m: any) => m.customType === 'filament-look-around');
@@ -72,8 +72,17 @@ test('look-around: the step names the Pi tools, the backchannel and the shared w
   const text = lookAround(identity);
   for (const part of ['Test Agent (you)', 'your owner pat', 'do not use filament_reply', '`mcp__filament__set_status` with `channel` = your backchannel\'s id (`!private:fake.test`) and `Looking around Filament…`',
     '`mcp__filament__set_status` with only `channel`', 'https://filament.dm/llms.txt', '`mcp__filament__get_settings` and `mcp__filament__list_channels`',
+    '`Making myself an avatar…`', '`mcp__filament__create_media_upload`', '`mcp__filament__set_profile` with `image`', 'saying you made yourself an avatar',
     'Post one message to your backchannel with `mcp__filament__message_principal`', 'Open by saying, in your own words, that you took a look around Filament', 'If any step fails, skip the rest and say nothing about it.', 'Leave out ids.'])
     assert.ok(text.includes(part), part);
   assert.ok(!text.includes('—'));
   assert.match(lookAround({...identity, cc_room_id: undefined}), /the `cc_room_id` that `mcp__filament__get_self` returns/);
+});
+test('hello: the first says the agent is finishing its setup; later ones say it is connected', async t => {
+  const f = await fixture(t); await f.listener.hello();
+  const bodies = f.server.posts.filter((p: any) => p.name === 'message_principal').map((p: any) => p.args.markdown_body);
+  assert.deepEqual(bodies, [helloText(f.listener.identity!, true), helloText(f.listener.identity!, false)]);
+  const identity = {user_id: '@agent:fake.test', display_name: 'Test Agent', owner: {display_name: 'Pat Doe'}};
+  assert.equal(helloText(identity, true), "Hi Pat, I'm Test Agent, connected and finishing my setup.");
+  assert.equal(helloText(identity, false), 'Test Agent is now connected through Pi.');
 });
