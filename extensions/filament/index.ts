@@ -2,6 +2,7 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Listener } from './listener.ts';
 import type { Options, ProcessState } from './listener.ts';
 import { answersWork } from './tools.ts';
+import { mover } from './move.ts';
 import type { Batch } from './render.ts';
 
 export const guidelines = [
@@ -64,5 +65,5 @@ function processState(directory: string): ProcessState {
 }
 export default async function filament(pi: ExtensionAPI) {
   const [{getAgentDir}, {Type}] = await Promise.all([import('@earendil-works/pi-coding-agent'), import('typebox')]);
-  register(pi, Type, {agentDir: getAgentDir, processState});
+  register(pi, Type, {agentDir: getAgentDir, processState, move: mover()});
 }

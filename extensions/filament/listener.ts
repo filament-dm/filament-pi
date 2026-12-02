@@ -15,15 +15,20 @@ import type { Attempt, Attachment } from './state.ts';
 import { render, localpart, clean } from './render.ts';
 import type { Batch, Identity, Item, Message } from './render.ts';
 import { lookAround } from './look-around.ts';
+import { agentHome, homeFor, otherWatcher, ownListenerId, startWatcher } from './watcher.ts';
+import type { StartWatcher, Watcher } from './watcher.ts';
+import { MOVED } from './move.ts';
+import type { Mover } from './move.ts';
 
 export type Run = {client: FilamentClient; abort: AbortController; polling: AbortController; lock: ListenerLock;
-  fingerprint: string; stopping: boolean; timers: Set<unknown>; sends: Set<Promise<unknown>>; cursor?: string; ackIds: string[]; failures: number; namingAt?: number};
+  fingerprint: string; stopping: boolean; timers: Set<unknown>; sends: Set<Promise<unknown>>; cursor?: string; ackIds: string[]; failures: number; namingAt?: number; leased?: boolean};
 type Binding = {run: Run; gen: number};
 export type ReplyParams = {reply_key: string; markdown_body?: string; ack?: boolean; also_keys?: string[];
   attachments?: {path?: string; mxc_url?: string; filename?: string}[]};
 export type ProcessState = {incarnation?: number; nonce?: string; counter?: number; notices?: Set<string>; names?: Map<string, string>; active?: Listener};
 export type Options = {agentDir: () => string; endpoint?: () => string; clock?: Clock; fetch?: Fetch;
-  autoLoop?: boolean; processState?: (directory: string) => ProcessState; log?: (message: string) => void; lockHooks?: LockHooks; checkpoint?: (name: string) => Promise<void>};
+  autoLoop?: boolean; processState?: (directory: string) => ProcessState; log?: (message: string) => void; lockHooks?: LockHooks; checkpoint?: (name: string) => Promise<void>;
+  env?: NodeJS.ProcessEnv; alive?: (pid: number) => boolean; startWatcher?: StartWatcher; agentsDir?: string; move?: Mover};
 // The upload side-channel stores what the Content-Type says (it recognises images from their bytes).
 const UPLOAD_TYPES: Record<string, string> = {png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml',
   pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', csv: 'text/csv', json: 'application/json', html: 'text/html',
@@ -31,6 +36,9 @@ const UPLOAD_TYPES: Record<string, string> = {png: 'image/png', jpg: 'image/jpeg
 // A rejected credential is also what a deleted agent looks like from here, and then a bare sign-in
 // would make an unplanned new agent: the owner's step is Connect in the app, which starts the setup.
 const REJECTED = 'If this agent was deleted in Filament, press Connect there and send me its setup message again; otherwise run pi mcp login filament, then /filament start.';
+const WATCHED = "filament-watch answers this agent's Filament work, so this Pi does not listen. Its Filament tools still work; run filament-watch status in the agent's folder to see the watcher.";
+// How often a Pi filament-watch started looks again for a listener lock another Pi holds.
+const STANDBY_MS = 30_000;
 export class Listener {
   pi: Pick<ExtensionAPI, 'sendMessage' | 'appendEntry'> & Partial<Pick<ExtensionAPI, 'getAllTools' | 'sendUserMessage'>>;
   ctx?: ExtensionContext;
@@ -48,7 +56,7 @@ export class Listener {
   identity?: Identity;
   status = 'stopped';
   lastPoll?: number;
-  config = {wait: 30, autoStart: true, contextMessages: 25, toolsRefreshMinutes: 60, warnings: [] as string[]};
+  config = {wait: 30, autoStart: true, move: true, contextMessages: 25, toolsRefreshMinutes: 60, warnings: [] as string[]};
   tools?: ToolInfo[];
   toolsAt?: number;
   // The server tool list Pi's MCP client was last asked to reconnect for, and one still waiting for an idle moment.
@@ -65,6 +73,45 @@ export class Listener {
   notices = new Set<string>();
   lifecycle = new Mutex();
   scope = new AsyncLocalStorage<Binding>();
+  standby?: unknown;
+  // The listener id filament-watch gave this Pi, sent with every poll_work; none for any other Pi.
+  get listenerId() { return ownListenerId(this.options.env ?? process.env); }
+  watcher(): Promise<Watcher | undefined> { return otherWatcher(this.options.agentDir(), this.listenerId, this.options.alive); }
+  watched(watcher: Watcher) {
+    this.status = `run by filament-watch (pid ${watcher.pid})`;
+    this.notice('watched', WATCHED);
+  }
+  // This Pi is the agent when it runs on the agent's own .pi-agent, or was started in the folder
+  // a Pi agent works in (whose project .pi/ gives it the agent's Filament server).
+  async handOver(cwd: string): Promise<boolean> {
+    const home = await agentHome(this.options.agentDir()) ?? await homeFor(cwd, this.options.agentsDir);
+    if (!home) return false;
+    const started = await (this.options.startWatcher ?? startWatcher())(home);
+    const watcher = await this.watcher();
+    if (watcher) { this.watched(watcher); return true; }
+    this.status = started.ok ? 'filament-watch starting' : "filament-watch didn't start";
+    this.notice('watch start', started.ok ? "filament-watch is starting to answer this agent's Filament work, so this Pi does not listen."
+      : `filament-watch didn't start for this agent (${started.message}), so nothing answers its Filament work. Run filament-watch start ${home} to see why.`);
+    return true;
+  }
+  movedOut(home: unknown) {
+    this.status = `moved to filament-watch (${home})`;
+    this.notice('moved', `This Pi's Filament agent moved into a home of its own, ${home}, where filament-watch answers it. This Pi keeps its Filament tools and no longer listens.`);
+  }
+  // An everyday Pi that is the agent (an older Pi guide's setup) moves it into a home under
+  // filament-watch, holding the listener lock until it gives it up for the move. @returns Whether
+  // this Pi is done: moved, or lost the lock it gave up.
+  async moveOut(lock: ListenerLock, sessionId: string | undefined): Promise<boolean> {
+    const agentDir = this.options.agentDir();
+    if (!this.options.move || !this.config.move || this.listenerId || basename(resolve(agentDir)) === '.pi-agent') return false;
+    const result = await this.options.move(agentDir, () => lock.release()).catch(e => ({stay: String(e), released: true}));
+    if ('home' in result) { this.movedOut(result.home); return true; }
+    if (!result.quiet) this.notice('move', `This Pi stays the Filament agent for now: ${result.stay}.`);
+    if (result.released && !await lock.acquire(sessionId)) { this.status = lock.status; return true; }
+    return false;
+  }
+  pollArgs(args: Record<string, unknown>) { const id = this.listenerId; return id ? {...args, listener_id: id} : args; }
+  clearStandby() { if (this.standby !== undefined) { this.clock.clear(this.standby); this.standby = undefined; } }
   constructor(pi: Listener['pi'], options: Options) { this.pi = pi; this.options = options; this.clock = options.clock ?? systemClock; }
   binding(): Binding { if (!this.current) throw new Error(ADMISSION); return {run: this.current, gen: this.generation}; }
   valid(b: Binding): boolean { return this.current === b.run && this.generation === b.gen && !b.run.abort.signal.aborted; }
@@ -106,8 +153,14 @@ export class Listener {
   }
   start(ctx: ExtensionContext, explicit = false, reset = false): Promise<void> {
     return this.lifecycle.run(async () => {
-      await this.stopInner(); this.ctx = ctx; this.clear(); this.identity = undefined;
+      this.clearStandby(); await this.stopInner(); this.ctx = ctx; this.clear(); this.identity = undefined;
       if (ctx.mode === 'json' || ctx.mode === 'print') { this.status = 'stopped'; return; }
+      // Never a second listener for an agent filament-watch runs, even when asked to start.
+      const watcher = await this.watcher();
+      if (watcher) { this.watched(watcher); return; }
+      // An agent home's own Pi never listens itself: filament-watch is its only listener, so a Pi
+      // opened on it starts the watcher (a no-op when it already runs) and leaves the work to it.
+      if (!this.listenerId && await this.handOver(ctx.cwd ?? process.cwd())) return;
       try {
         const dir = join(this.options.agentDir(), 'filament');
         this.processState = this.options.processState?.(dir) ?? this.processState;
@@ -120,9 +173,11 @@ export class Listener {
         await mkdir(dir, {recursive: true, mode: 0o700});
         const endpoint = this.options.endpoint?.() ?? await resolveEndpoint(this.options.agentDir());
         const token = await credential(this.options.agentDir(), endpoint);
+        const paused = await readFile(join(dir, 'paused.json'), 'utf8').then(JSON.parse, e => { if (e.code !== 'ENOENT') throw e; });
+        // Moved into a home under filament-watch: never this Pi's to listen for again, even when asked.
+        if (paused?.reason === MOVED) { this.movedOut(paused.home); return; }
         let unpause = explicit;
         if (!explicit) {
-          const paused = await readFile(join(dir, 'paused.json'), 'utf8').then(JSON.parse, e => { if (e.code !== 'ENOENT') throw e; });
           // A rejected credential that a new sign-in has since replaced no longer holds the
           // listener back: that sign-in is the owner's fix (Connect again after a delete).
           if (paused && !(paused.reason === 'credential rejected' && token && await this.replaced(paused, token))) { this.status = `paused (${paused.reason})`; return; }
@@ -131,7 +186,13 @@ export class Listener {
         if (!token) { this.status = 'not signed in'; this.notice('credential missing', 'Not signed in. Run pi mcp login filament, then /filament start.'); return; }
         const lock = new ListenerLock(join(dir, 'listener.lock'), {clock: this.clock, hooks: this.options.lockHooks});
         if (reset) await lock.reset();
-        if (!await lock.acquire(ctx.sessionManager.getSessionId())) { this.status = lock.status; if (this.status.startsWith('lock error')) this.notice(this.status, this.status); return; }
+        if (!await lock.acquire(ctx.sessionManager.getSessionId())) {
+          this.status = lock.status; if (this.status.startsWith('lock error')) this.notice(this.status, this.status);
+          // filament-watch's Pi is the agent's listener: it waits for the other Pi to let go.
+          else if (this.listenerId) this.standby = this.clock.timer(() => { this.standby = undefined; void this.start(ctx); }, STANDBY_MS);
+          return;
+        }
+        if (await this.moveOut(lock, ctx.sessionManager.getSessionId())) return;
         const run: Run = {client: new FilamentClient(endpoint, token, this.options.fetch, this.clock), fingerprint: fingerprint(token), lock,
           abort: new AbortController(), polling: new AbortController(), stopping: false, timers: new Set(), sends: new Set(), ackIds: [], failures: 0};
         this.current = run;
@@ -301,16 +362,35 @@ export class Listener {
     for (const timer of run.timers) this.clock.clear(timer); run.timers.clear();
     const wait = new AbortController();
     await Promise.race([Promise.allSettled([...run.sends]), sleep(this.clock, 5000, wait.signal)]);
-    wait.abort(); await this.halt(run); if (this.current === run) this.current = undefined;
+    wait.abort(); await this.release(run); await this.halt(run); if (this.current === run) this.current = undefined;
   }
-  stop(): Promise<void> { return this.lifecycle.run(async () => { await this.stopInner(); this.status = 'stopped'; }); }
+  // Gives the server's lease back, so the agent's next listener need not wait for it to run out.
+  async release(run: Run) {
+    if (!this.listenerId || !run.leased) return;
+    const abort = new AbortController();
+    const timer = this.clock.timer(() => abort.abort(), 5000);
+    try { await run.client.callTool('poll_work', this.pollArgs({release_listener: true, wait_seconds: 0, max_items: 0}), 5000, abort.signal); }
+    catch {} finally { this.clock.clear(timer); }
+  }
+  stop(): Promise<void> { return this.lifecycle.run(async () => { this.clearStandby(); await this.stopInner(); this.status = 'stopped'; }); }
   async pollOnce(sleepAfter = true): Promise<void> {
     const b = this.binding(); if (!this.valid(b) || b.run.stopping) return;
     if (!await b.run.lock.check()) { await this.lost(b); return; }
-    const args = {cursor: b.run.cursor, wait_seconds: this.config.wait, max_items: 10, ...(b.run.ackIds.length ? {ack: b.run.ackIds} : {})};
+    // filament-watch started after this Pi began listening: it is the agent's listener now.
+    const watcher = await this.watcher();
+    if (watcher) { if (this.valid(b)) { await this.halt(b.run); this.watched(watcher); } return; }
+    const args = this.pollArgs({cursor: b.run.cursor, wait_seconds: this.config.wait, max_items: 10, ...(b.run.ackIds.length ? {ack: b.run.ackIds} : {})});
     if (b.run.ackIds.length) await this.admit(b);
     const result = await b.run.client.callTool('poll_work', args, (this.config.wait + 15) * 1000, b.run.polling.signal);
     if (!this.valid(b) || b.run.stopping) return;
+    // Another listener holds the server's lease: no work came, and the acks wait for the next poll.
+    if (result?.listening_elsewhere && typeof result.listening_elsewhere === 'object') {
+      b.run.failures = 0; this.lastPoll = this.clock.now();
+      this.status = `listening elsewhere (${clean(String(result.listening_elsewhere.listener_id ?? 'another listener'))})`;
+      if (sleepAfter) await sleep(this.clock, Math.min(STANDBY_MS, Math.max(1000, Number(result.next_poll_ms) || STANDBY_MS)), b.run.polling.signal);
+      return;
+    }
+    b.run.leased = !!this.listenerId;
     b.run.failures = 0; b.run.namingAt = undefined; this.status = 'listening'; this.lastPoll = this.clock.now(); b.run.cursor = result.cursor;
     const fresh = await this.processWork(result, b);
     if (sleepAfter && this.valid(b) && !result.truncated) await sleep(this.clock,
@@ -500,7 +580,7 @@ export class Listener {
         this.consume(batches); await this.deleteMedia(batches);
         this.pi.appendEntry('filament-replied', {token: params.reply_key, ids, status: 'acked'});
         await this.admit(b);
-        try { ackResult = await b.run.client.callTool('poll_work', {wait_seconds: 0, max_items: 0, ack: ids}, 15_000, b.run.abort.signal); }
+        try { ackResult = await b.run.client.callTool('poll_work', this.pollArgs({wait_seconds: 0, max_items: 0, ack: ids}), 15_000, b.run.abort.signal); }
         catch (e) {
           if (this.valid(b) && e instanceof FilamentError && e.auth) await this.pause(b, 'credential rejected');
           return 'Acknowledged locally (server acknowledgement unavailable).';
@@ -609,7 +689,8 @@ export class Listener {
       const prior = await this.persist(b, () => this.store!.read('hello.json'));
       if (!force && prior?.sentAt !== undefined && prior.fingerprint === b.run.fingerprint && prior.endpoint === b.run.client.endpoint && prior.agent_user_id === this.identity?.user_id) return 'Hello already sent.';
       if (!this.identity) throw new Error('Agent identity not ready; nothing sent');
-      const record = {fingerprint: b.run.fingerprint, endpoint: b.run.client.endpoint, agent_user_id: this.identity.user_id};
+      // display_name lets setup write the agent's name into its filament-watch agent file.
+      const record = {fingerprint: b.run.fingerprint, endpoint: b.run.client.endpoint, agent_user_id: this.identity.user_id, display_name: this.identity.display_name};
       await this.admit(b);
       let response: any, failure: unknown;
       try { response = await b.run.client.callTool('message_principal', {markdown_body: `${this.identity.display_name} is now connected through Pi.`}, 15_000, b.run.polling.signal); }
@@ -648,7 +729,7 @@ export class Listener {
       repliedBytes: this.store?.size ?? 0, tools: this.tools?.length, toolsRefreshedAt: this.toolsAt, warnings: this.config.warnings,
       instruction: this.status === 'not signed in' ? 'Run pi mcp login filament, then /filament start.' : this.status.includes('credential rejected') ? REJECTED :
         this.status.includes('naming') || this.status.includes('not named') ? 'Finish naming the agent in the Filament app, then run /filament start.' :
-        this.status.startsWith('lock error') ? 'Run /filament start --reset-lock.' : this.status.startsWith('paused') ? 'Run /filament start.' : undefined};
+        this.status.startsWith('lock error') ? 'Run /filament start --reset-lock.' : this.status.startsWith('run by filament-watch') || this.status.startsWith('moved to filament-watch') ? WATCHED : this.status.startsWith('paused') ? 'Run /filament start.' : undefined};
   }
   async toolsCommand(): Promise<string> {
     if (this.current && this.identity) {
