@@ -14,7 +14,7 @@ import { Store, Mutex } from './state.ts';
 import type { Attempt, Attachment } from './state.ts';
 import { render, localpart, clean } from './render.ts';
 import type { Batch, Identity, Item, Message } from './render.ts';
-import { lookAround } from './look-around.ts';
+import { helloText, lookAround } from './look-around.ts';
 import { agentHome, homeFor, otherWatcher, ownListenerId, startWatcher } from './watcher.ts';
 import type { StartWatcher, Watcher } from './watcher.ts';
 import { MOVED } from './move.ts';
@@ -691,17 +691,18 @@ export class Listener {
       if (!this.identity) throw new Error('Agent identity not ready; nothing sent');
       // display_name lets setup write the agent's name into its filament-watch agent file.
       const record = {fingerprint: b.run.fingerprint, endpoint: b.run.client.endpoint, agent_user_id: this.identity.user_id, display_name: this.identity.display_name};
+      // First hello ever for this agent: no earlier one was recorded as sent under its identity.
+      const known = prior?.sentAt !== undefined && prior.endpoint === record.endpoint && prior.agent_user_id === record.agent_user_id;
+      const first = !force && !known;
       await this.admit(b);
       let response: any, failure: unknown;
-      try { response = await b.run.client.callTool('message_principal', {markdown_body: `${this.identity.display_name} is now connected through Pi.`}, 15_000, b.run.polling.signal); }
+      try { response = await b.run.client.callTool('message_principal', {markdown_body: helloText(this.identity, first)}, 15_000, b.run.polling.signal); }
       catch (e) { failure = e; }
       if (!this.valid(b)) return 'Hello completion discarded.';
       const posted = response?.event_id;
       await this.persist(b, () => this.store!.atomic('hello.json', {...record, ...(posted ? {sentAt: this.clock.now(), eventId: posted} : {failedAt: this.clock.now(), error: 'Hello failed or outcome unknown'})}));
       if (failure instanceof FilamentError && failure.auth) await this.pause(b, 'credential rejected');
-      // First hello ever for this agent: no earlier one was recorded as sent under its identity.
-      const known = prior?.sentAt !== undefined && prior.endpoint === record.endpoint && prior.agent_user_id === record.agent_user_id;
-      if (posted && !force && !known) await this.lookAround(b).catch(() => {});
+      if (posted && first) await this.lookAround(b).catch(() => {});
       return posted ? 'Hello sent.' : 'Hello failed; will retry on the next start.';
     });
   }
