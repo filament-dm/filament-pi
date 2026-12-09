@@ -99,6 +99,17 @@ test('L16 render: preserve member links and code; show token, prior key and nudg
   const text = render(f.listener.batches.get(f.key())!, f.listener.identity!, f.listener.names, ['earlier#1'], true);
   assert.ok(text.includes(f.key())); assert.ok(text.includes('earlier#1')); assert.match(text, /handed this Filament message earlier/); assert.ok(text.includes(body)); assert.match(text, /Recent context/); assert.match(text, /Thread so far/);
 });
+test('L16 render: event ids for requested_in; a scheduled wake names where its result goes', async t => {
+  const f = await fixture(t); const item = f.server.enqueue('$wake', '!private:fake.test', {msgtype: 'dm.filament.scheduled_wake'});
+  item.reply_with = {tool: 'post_message', args: {channel: '!news:fake.test'}}; await f.poll();
+  const content = f.work()[0].content;
+  assert.match(content, /for tools that ask for one \(such as schedule_wake's requested_in\): \$wake\./);
+  assert.match(content, /wake you scheduled with schedule_wake\. filament_reply posts your result in channel !news:fake\.test/);
+});
+test('L16 render: an ordinary message names no wake', async t => {
+  const f = await fixture(t); f.server.enqueue('A'); await f.poll();
+  assert.doesNotMatch(f.work()[0].content, /schedule_wake\. filament_reply/);
+});
 test('L16 render: sender by profile displayname (asked by mxid) and time from the server timestamp', async t => {
   const f = await fixture(t); f.server.enqueue('A'); await f.poll();
   assert.equal(f.server.requests.find(r => r.name === 'get_user_profile')?.args.mxid, '@sender:fake.test');
