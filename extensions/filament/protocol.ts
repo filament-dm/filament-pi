@@ -4,7 +4,7 @@ export interface Clock {
   clear(id: unknown): void;
 }
 // This package's version, as in package.json (a test keeps them equal).
-export const PACKAGE_VERSION = '0.2.4';
+export const PACKAGE_VERSION = '0.2.5';
 
 export const systemClock: Clock = {
   now: () => Date.now(), timer: (fn, ms) => setTimeout(fn, ms),

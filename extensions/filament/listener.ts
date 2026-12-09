@@ -15,6 +15,8 @@ import type { Attempt, Attachment } from './state.ts';
 import { render, localpart, clean } from './render.ts';
 import type { Batch, Identity, Item, Message } from './render.ts';
 import { helloText, lookAround } from './look-around.ts';
+import { healthOf, principalNote, reasonOf } from './health.ts';
+import type { Health } from './health.ts';
 import { agentHome, homeFor, otherWatcher, ownListenerId, startWatcher } from './watcher.ts';
 import type { StartWatcher, Watcher } from './watcher.ts';
 import { MOVED } from './move.ts';
@@ -39,6 +41,10 @@ const REJECTED = 'If this agent was deleted in Filament, press Connect there and
 const WATCHED = "filament-watch answers this agent's Filament work, so this Pi does not listen. Its Filament tools still work; run filament-watch status in the agent's folder to see the watcher.";
 // How often a Pi filament-watch started looks again for a listener lock another Pi holds.
 const STANDBY_MS = 30_000;
+// A failing model fails every turn: each status is reported at most once in 10 minutes, and the
+// principal is told at most once an hour, as filament-watch does for Claude Code and Codex.
+const HEALTH_REPORT_MS = 10 * 60_000;
+const HEALTH_TELL_MS = 60 * 60_000;
 export class Listener {
   pi: Pick<ExtensionAPI, 'sendMessage' | 'appendEntry'> & Partial<Pick<ExtensionAPI, 'getAllTools' | 'sendUserMessage'>>;
   ctx?: ExtensionContext;
@@ -52,6 +58,7 @@ export class Listener {
   unanswered = new Map<string, Set<string>>();
   names = new Map<string, string>();
   mediaMutex = new Mutex();
+  healthMutex = new Mutex();
   mediaFiles = new Map<string, Set<string>>();
   identity?: Identity;
   status = 'stopped';
@@ -536,6 +543,46 @@ export class Listener {
         this.unanswered.set(batch.channel_id, parked);
         void this.deleteMedia([batch]);
       }
+    }
+  }
+  // Pi makes its model calls in this process, so nothing outside it sees them fail. Each finished
+  // assistant message says how its call went: an error is reported to the Status page and told to
+  // the principal; the next good one clears it.
+  modelResult(message: any) {
+    if (message?.role !== 'assistant' || message.stopReason === 'aborted') return;
+    const task = this.healthMutex.run(() => message.stopReason === 'error'
+      ? this.modelFailed(String(message.errorMessage ?? ''), typeof message.provider === 'string' ? message.provider : undefined)
+      : this.modelRecovered());
+    void task.catch(e => (this.options.log ?? (s => console.error(s)))(`[filament] health report failed: ${(e as Error).message}`));
+  }
+  async modelFailed(error: string, provider?: string) {
+    if (!this.current || !this.identity || !this.store) return;
+    const b = this.binding(), store = this.store, now = this.clock.now();
+    const status = healthOf(error), reason = reasonOf(error);
+    const prior = await store.read('health.json');
+    const reported = prior?.status === status && now - (prior.reportedAt ?? 0) < HEALTH_REPORT_MS;
+    const told = prior?.status === status && now - (prior.toldAt ?? 0) < HEALTH_TELL_MS;
+    if (!reported) await this.reportHealth(b, {status, reason, ...(provider ? {provider} : {})});
+    let toldAt = told ? prior.toldAt : undefined;
+    if (!told && this.valid(b)) {
+      await this.admit(b);
+      const response = await b.run.client.callTool('message_principal', {markdown_body: principalNote(this.identity.display_name, status, reason)}, 15_000, b.run.polling.signal).catch(() => undefined);
+      if (response?.event_id) toldAt = now;
+    }
+    if (!this.valid(b)) return;
+    await this.scope.run(b, () => store.atomic('health.json', {status, reason, reportedAt: reported ? prior.reportedAt : now, ...(toldAt ? {toldAt} : {})}));
+  }
+  async modelRecovered() {
+    if (!this.current || !this.store || !await this.store.read('health.json')) return;
+    const b = this.binding(), store = this.store;
+    await this.reportHealth(b, {status: 'ok'});
+    if (this.valid(b)) await this.scope.run(b, () => store.remove('health.json'));
+  }
+  async reportHealth(b: Binding, args: {status: Health | 'ok'; reason?: string; provider?: string}) {
+    try { await b.run.client.callTool('report_health', args, 8000, b.run.polling.signal); }
+    catch (e) {
+      if (e instanceof FilamentError && e.auth) throw e;
+      if (this.valid(b)) (this.options.log ?? (s => console.error(s)))(`[filament] couldn't report ${args.status} health to Filament: ${(e as Error).message}`);
     }
   }
   async deleteMedia(batches: Batch[]) {

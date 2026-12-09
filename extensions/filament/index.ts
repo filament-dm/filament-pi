@@ -47,6 +47,7 @@ export function register(pi: ExtensionAPI, Type: any, options: Options): Listene
   pi.on('session_tree', () => listener.clear());
   pi.on('agent_start', () => listener.agentStart());
   pi.on('agent_settled', () => listener.settled());
+  pi.on('message_end', event => listener.modelResult(event.message));
   pi.on('tool_call', event => blockPosting(event.toolName, event.input as Record<string, unknown>, listener.batches.values()));
   pi.on('before_agent_start', event => {
     const section = listener.promptSection();

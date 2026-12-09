@@ -1,6 +1,6 @@
 {
   "name": "filament-pi",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "A live Filament agent inside Pi",
   "type": "module",
   "keywords": ["pi-package"],
