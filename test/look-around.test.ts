@@ -83,6 +83,6 @@ test('hello: the first says the agent is finishing its setup; later ones say it 
   const bodies = f.server.posts.filter((p: any) => p.name === 'message_principal').map((p: any) => p.args.markdown_body);
   assert.deepEqual(bodies, [helloText(f.listener.identity!, true), helloText(f.listener.identity!, false)]);
   const identity = {user_id: '@agent:fake.test', display_name: 'Test Agent', owner: {display_name: 'Pat Doe'}};
-  assert.equal(helloText(identity, true), "Hi Pat, I'm Test Agent, connected and finishing my setup.");
+  assert.equal(helloText(identity, true), "Hi Pat, I'm Test Agent, connected and finishing my setup, give me a few minutes.");
   assert.equal(helloText(identity, false), 'Test Agent is now connected through Pi.');
 });
