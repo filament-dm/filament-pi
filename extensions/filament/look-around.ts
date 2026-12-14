@@ -2,10 +2,11 @@ import { clean } from './render.ts';
 import type { Identity } from './render.ts';
 
 // The listener's hello. The first one matches every Filament agent guide's first hello: one
-// sentence, the agent is connected and finishing its setup; avatar and look-around come after.
+// sentence, the agent is connected and finishing its setup, give it a few minutes; avatar and
+// look-around come after.
 export function helloText(identity: Identity, first: boolean): string {
   const agent = clean(identity.display_name), owner = clean(identity.owner.display_name).trim().split(/\s+/)[0];
-  return first ? `Hi${owner ? ` ${owner}` : ''}, I'm ${agent}, connected and finishing my setup.` : `${agent} is now connected through Pi.`;
+  return first ? `Hi${owner ? ` ${owner}` : ''}, I'm ${agent}, connected and finishing my setup, give me a few minutes.` : `${agent} is now connected through Pi.`;
 }
 
 // The avatar and look-around steps every Filament agent guide gives a new agent after its first
