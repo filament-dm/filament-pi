@@ -59,6 +59,8 @@ export class Listener {
   names = new Map<string, string>();
   mediaMutex = new Mutex();
   healthMutex = new Mutex();
+  // The running turn's last failed model call, not reported while Pi may still retry it.
+  modelError?: {b: Binding; error: string; provider?: string};
   mediaFiles = new Map<string, Set<string>>();
   identity?: Identity;
   status = 'stopped';
@@ -529,7 +531,9 @@ export class Listener {
       {triggerTurn: true, deliverAs: this.ctx?.isIdle() ? undefined : sameConversation ? 'steer' : 'followUp'});
   }
   agentStart() { this.runStartedAt = this.clock.now(); }
-  settled() {
+  settled(aborted = false) {
+    const failed = this.modelError; this.modelError = undefined;
+    if (failed && !aborted) this.healthTask(() => this.modelFailed(failed.b, failed.error, failed.provider));
     this.reconnectMcp();
     for (const batch of [...this.batches.values()]) {
       if (batch.deliveredAt >= this.runStartedAt) continue;
@@ -546,18 +550,23 @@ export class Listener {
     }
   }
   // Pi makes its model calls in this process, so nothing outside it sees them fail. Each finished
-  // assistant message says how its call went: an error is reported to the Status page and told to
-  // the principal; the next good one clears it.
+  // assistant message says how its call went. Pi retries passing errors itself, so an error is only
+  // remembered here; if it still stands when Pi settles, it is reported to the Status page and told
+  // to the principal. The next good call clears it. A person's interruption drops it unreported.
   modelResult(message: any) {
-    if (message?.role !== 'assistant' || message.stopReason === 'aborted') return;
-    const task = this.healthMutex.run(() => message.stopReason === 'error'
-      ? this.modelFailed(String(message.errorMessage ?? ''), typeof message.provider === 'string' ? message.provider : undefined)
-      : this.modelRecovered());
-    void task.catch(e => (this.options.log ?? (s => console.error(s)))(`[filament] health report failed: ${(e as Error).message}`));
+    if (message?.role !== 'assistant') return;
+    this.modelError = undefined;
+    if (message.stopReason === 'aborted') return;
+    if (message.stopReason !== 'error') this.healthTask(() => this.modelRecovered());
+    else if (this.current) this.modelError = {b: this.binding(), error: String(message.errorMessage ?? ''), provider: typeof message.provider === 'string' ? message.provider : undefined};
   }
-  async modelFailed(error: string, provider?: string) {
-    if (!this.current || !this.identity || !this.store) return;
-    const b = this.binding(), store = this.store, now = this.clock.now();
+  healthTask(fn: () => Promise<void>) {
+    void this.healthMutex.run(fn).catch(e => (this.options.log ?? (s => console.error(s)))(`[filament] health report failed: ${(e as Error).message}`));
+  }
+  // `b` is the listener the call failed under: after a stop, restart or session change it reports nothing.
+  async modelFailed(b: Binding, error: string, provider?: string) {
+    if (!this.valid(b) || !this.identity || !this.store) return;
+    const store = this.store, now = this.clock.now();
     const status = healthOf(error), reason = reasonOf(error);
     const prior = await store.read('health.json');
     const reported = prior?.status === status && now - (prior.reportedAt ?? 0) < HEALTH_REPORT_MS;
